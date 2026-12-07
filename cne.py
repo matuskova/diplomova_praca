@@ -1,219 +1,252 @@
+"""
+CN identification with CNTools (CNE, or one of the two k-means baselines), starting from an .h5ad file.
+Produces the same outputs as spatial_lda_impl.py, so the two methods can be compared directly.
+
+Environment: the same `cntools` conda environment (Python 3.8) as for spatial_lda_impl.py.
+"""
+
+import pickle
+import re
+
 import anndata as ad
-import pandas as pd
-from cntools.datasets import Dataset
-from cntools.identification import CNE
-from cntools.smoothing import NaiveSmooth
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import seaborn as sns
 
-PATH = "C:\\Users\\zuzka\\Documents\\diplomovka_data\\pdac_phenotypes.h5ad"
-MIN_K = 2
-MAX_K = 15
-PLOTS_PER_FIG = 4
+from settings import *
 
-import os
-import contextlib
+METHOD = "cne"                   # "cne"             - full CNE (distance weights + CF-IDF + spatial k-means)
+                                 # "kmeans_weighted" - distance-weighted fractions + plain k-means
+                                 # "cc"              - standard fractions of the CC_M nearest cells + k-means (Schurch)
+N_CNS_LIST = [N_CNS]             # [N_CNS] -> the chosen K; K_SWEEP -> all K for choosing K
 
-@contextlib.contextmanager
-def suppress_stdout_stderr():
-    with open(os.devnull, "w") as fnull:
-        with contextlib.redirect_stdout(fnull), contextlib.redirect_stderr(fnull):
-            yield
+REUSE_RESULTS = True
+N_PLOT_IMAGES = 6                # images per PNG; all images are drawn, over several files
+SHOW_PLOTS = False
 
-def get_df(path):
-    adata = ad.read_h5ad(path)
 
-    df = adata.obs[[
-        "X_centroid",
-        "Y_centroid",
-        "phenotype_merged",
-        "imageid",
-        "patient_id"
-    ]].copy()
+def safe_name(value, prefix):
+    name = re.sub(r"[^0-9A-Za-z_]", "_", str(value))
+    return prefix + name if name.isnumeric() else name
 
-    df = df.rename(columns={
-        "X_centroid": "X",
-        "Y_centroid": "Y",
-        "phenotype_merged": "CT",
-        "imageid": "Image",
-        "patient_id": "Sample"
-    })
 
-    df["Group"] = "All"
-    df.insert(0, "CellID", df.index.astype(str))
+def read_input():
+    adata = ad.read_h5ad(H5AD_PATH)
+    obs = adata.obs
+    xy = obs[[X_COL, Y_COL]].to_numpy()
+    return adata, obs, xy
 
-    # force safe dtypes
-    df["X"] = pd.to_numeric(df["X"], errors="coerce")
-    df["Y"] = pd.to_numeric(df["Y"], errors="coerce")
-    df["CT"] = df["CT"].astype(str)
-    df["Image"] = df["Image"].astype(str)
-    df["Sample"] = df["Sample"].astype(str)
-    df["Group"] = df["Group"].astype(str)
 
-    # remove bad rows
+def load_table(obs, xy):
+    """Build the CNTools table: Group, Sample, Image, X, Y, CT (one row per cell)."""
+
+    df = pd.DataFrame(index=obs.index)
+    df["Group"] = obs[GROUP_COL].astype(str).to_numpy() if GROUP_COL else "all"
+    df["Image"] = obs[IMAGE_COL].astype(str).to_numpy()
+    df["Image_orig"] = df["Image"]
+    df["Sample"] = obs[SAMPLE_COL].astype(str).to_numpy() if SAMPLE_COL else df["Image"]
+    df["X"], df["Y"] = xy[:, 0].astype(float), xy[:, 1].astype(float)
+    df["CT"] = obs[CT_COL].astype(str).to_numpy()
+
     df = df.dropna(subset=["X", "Y"])
-    df = df[df["CT"] != "nan"].copy()
-    df = df[df["Image"] != "nan"].copy()
-    df = df[df["Sample"] != "nan"].copy()
+    df = df[(df["CT"] != "nan") & (df["Image"] != "nan") & (df["Sample"] != "nan")]
 
-    # print(df.dtypes)
-    # print(df.head())
-    # print(df.shape)
+    if IMAGES_TO_USE is not None:
+        df = df[df["Image"].isin([str(i) for i in IMAGES_TO_USE])]
 
-    # small test data
-    df = df.sample(20000, random_state=0).copy()
+    for col, prefix in [("Sample", "s"), ("Image", "i")]:
+        safe = df[col].map(lambda v: safe_name(v, prefix))
+        assert safe.nunique() == df[col].nunique(), f"{col} names collide after cleaning"
+        df[col] = safe
 
-    return df
+    return df.sort_values(["Sample", "Image"], kind="stable")
 
-def build_dataset(df):
-    for col in ["CT", "Image", "Sample", "Group", "CellID"]:
-        df[col] = df[col].astype(str)
 
-    ct_order = sorted(df["CT"].unique())
+CN_COLOURS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#898781"]
 
-    # print(df.shape)
-    # print(df[["Sample", "Image", "CT"]].head())
-    # print(df[["Sample", "Image"]].drop_duplicates().head(10))
 
-    ds = Dataset(df, ct_order)
-    print("Dataset created")
+def cn_colours(n_cns):
+    if n_cns <= len(CN_COLOURS):
+        return CN_COLOURS[:n_cns]
+    return [plt.get_cmap("tab20")(i % 20) for i in range(n_cns)]
 
-    return ds
 
-def run_cne(ds, cluster_count):
-    cne = CNE(
-        n_cns=cluster_count,
-        perp=15,
-        lam=0.25,
-        seed=0,
-        verbose=False
-    )
+def finish(fig, path):
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    print("saved", path)
+    if SHOW_PLOTS:
+        plt.show()
+    plt.close(fig)
 
-    with suppress_stdout_stderr():
-        cns = cne.fit(ds)
 
-    print("CNE finished")
-    return cne, cns
+def plot_composition(df, out_dir, tag):
+    """Heatmap: which cell types make up each CN (each row sums to 1)."""
+    comp = pd.crosstab(df["CN"], df["CT"], normalize="index")
+    sizes = df["CN"].value_counts().sort_index()
+    fig, ax = plt.subplots(figsize=(1.5 + 0.6 * comp.shape[1], 1.5 + 0.45 * comp.shape[0]))
+    im = ax.imshow(comp.to_numpy(), cmap="Blues", vmin=0, vmax=1, aspect="auto")
+    for i in range(comp.shape[0]):
+        for j in range(comp.shape[1]):
+            v = comp.iat[i, j]
+            if v >= 0.05:
+                ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=7,
+                        color="white" if v > 0.55 else "#0b0b0b")
+    ax.set_xticks(range(comp.shape[1]))
+    ax.set_xticklabels(comp.columns, rotation=45, ha="right")
+    ax.set_yticks(range(comp.shape[0]))
+    ax.set_yticklabels([f"CN {cn}  (n={sizes[cn]:,})" for cn in comp.index])
+    ax.set_title("Cell-type composition of each cellular neighbourhood")
+    fig.colorbar(im, ax=ax, label="fraction of cells in the CN", fraction=0.03, pad=0.02)
+    finish(fig, out_dir / f"plot_cn_composition_{tag}.png")
 
-def run_smooth(cne, cns, ds, k):
-    smoother = NaiveSmooth(
-        ds=ds,
-        n_cns=k,
-        feats=cne.feats,
-        s=3,
-        verbose=False
-    )
 
-    with suppress_stdout_stderr():
-        cns_smooth = smoother.fit(cns)
-
-    print("Naive smoothing finished")
-    return cns_smooth
-
-def attach_labels(cns_smooth, df):
-    rows = []
-
-    for sample in cns_smooth:
-        for image in cns_smooth[sample]:
-
-            labels = cns_smooth[sample][image]
-
-            # select the cells from df_small that belong to this sample and image
-            df_img = df[
-                (df["Sample"] == sample) &
-                (df["Image"] == image)
-            ].copy()
-
-            # safety check
-            if len(df_img) != len(labels):
-                print(f"Mismatch in sample={sample}, image={image}: "
-                      f"{len(df_img)} rows in df_small vs {len(labels)} labels")
-                continue
-
-            # attach one CN label to each cell
-            for cell_id, ct, cn in zip(df_img["CellID"], df_img["CT"], labels):
-                rows.append({
-                    "CellID": cell_id,
-                    "CT": ct,
-                    "Sample": sample,
-                    "Image": image,
-                    "CN": int(cn)
-                })
-
-    cn_df = pd.DataFrame(rows)
-
-    # print(cn_df.head())
-    # print(cn_df.shape)
-    # print(cn_df["CN"].value_counts().sort_index())
-
-    return cn_df
-
-def calculate_enrichments(cn_df):
-    # counts
-    counts = pd.crosstab(cn_df["CT"], cn_df["CN"])
-
-    # global CT frequency
-    F = cn_df["CT"].value_counts(normalize=True)
-
-    enrichment = pd.DataFrame(index=counts.index, columns=counts.columns)
-
+def calculate_enrichments(df):
+    """Enrichment score: log2 of (CT fraction in the CN) / (CT fraction overall)."""
+    counts = pd.crosstab(df["CT"], df["CN"])
+    F = df["CT"].value_counts(normalize=True)
+    enrichment = pd.DataFrame(index=counts.index, columns=counts.columns, dtype=float)
     for ct in counts.index:
         for cn in counts.columns:
-
             Cnt = counts.loc[ct, cn]
             Cn = counts[cn].sum()
-
             enrichment.loc[ct, cn] = np.log2((Cnt + F[ct]) / (Cn + 1)) - np.log2(F[ct])
-
-    enrichment = enrichment.astype(float)
-
-    print(enrichment.head())
-
     return enrichment
 
-def create_plot(enrichment, ax, k, show_ylabels=True):
-    sns.heatmap(
-        enrichment,
-        cmap="RdBu_r",
-        center=0,
-        ax=ax,
-        cbar=True
-    )
 
-    ax.set_title(f"n_cns = {k}")
+def plot_enrichment(df, out_dir, tag, n_cns):
+    enr = calculate_enrichments(df)
+    enr.round(3).to_csv(out_dir / f"cn_enrichment_{tag}.csv")
+    fig, ax = plt.subplots(figsize=(2 + 0.6 * enr.shape[1], 1.5 + 0.4 * enr.shape[0]))
+    sns.heatmap(enr, cmap="RdBu_r", center=0, ax=ax, cbar=True)
+    ax.set_title(f"CT enrichment per CN (n_cns = {n_cns})")
     ax.set_xlabel("CN")
-    ax.set_ylabel("CT" if show_ylabels else "")
-
-    if not show_ylabels:
-        ax.set_yticklabels([])
-
-    ax.tick_params(axis="x", labelsize=8)
-    ax.tick_params(axis="y", labelsize=7, pad=2)
+    ax.set_ylabel("CT")
+    finish(fig, out_dir / f"plot_cn_enrichment_{tag}.png")
 
 
-def run_pipeline(df, ds, ax, k, show_ylabels=True):
-    cne, cns = run_cne(ds, k)
-    cns_smooth = run_smooth(cne, cns, ds, k)
-    cn_df = attach_labels(cns_smooth, df)
-    enr = calculate_enrichments(cn_df)
-    create_plot(enr, ax, k, show_ylabels=show_ylabels)
+def plot_maps(df, out_dir, tag, n_cns):
+    """Spatial maps of all images, N_PLOT_IMAGES per PNG, each cell coloured by its CN."""
+    all_groups = list(df.groupby("Image_orig", sort=False))
+    n_files = int(np.ceil(len(all_groups) / N_PLOT_IMAGES))
+    for part in range(n_files):
+        groups = all_groups[part * N_PLOT_IMAGES:(part + 1) * N_PLOT_IMAGES]
+        suffix = f"_part{part + 1}of{n_files}" if n_files > 1 else ""
+        plot_map_page(groups, out_dir / f"plot_cn_maps_{tag}{suffix}.png", n_cns)
 
 
-df = get_df(PATH)
-ds = build_dataset(df)
+def plot_map_page(groups, path, n_cns):
+    """One PNG with a grid of spatial maps (3 per row)."""
+    colours = cn_colours(n_cns)
+    n_cols = min(3, len(groups))
+    n_rows = int(np.ceil(len(groups) / n_cols))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows), squeeze=False)
+    for ax in axes.ravel():
+        ax.axis("off")
+    for ax, (image, d) in zip(axes.ravel(), groups):
+        size = float(np.clip(20000 / len(d), 0.5, 12))      # smaller dots for bigger images
+        ax.scatter(d["X"], d["Y"], c=[colours[cn] for cn in d["CN"]], s=size, linewidths=0)
+        ax.set_aspect("equal")
+        ax.invert_yaxis()                                   # image coordinates: y grows downwards
+        ax.set_title(f"{image}  ({len(d):,} cells)", fontsize=10)
+    handles = [plt.Line2D([], [], marker="o", linestyle="", markersize=8, color=colours[cn], label=f"CN {cn}")
+               for cn in range(n_cns)]
+    fig.legend(handles=handles, loc="center left", bbox_to_anchor=(1.0, 0.5), frameon=False)
+    smooth_txt = f", Naive Smoothing s={SMOOTH_S}" if SMOOTH else ""
+    fig.suptitle(f"{method_title()} cellular neighbourhoods  (K={n_cns}{smooth_txt})")
+    fig.tight_layout()
+    finish(fig, path)
 
-for i, k in enumerate(range(MIN_K, MAX_K + 1)):
 
-    if i % PLOTS_PER_FIG == 0:
-        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-        axes = axes.flatten()
+def make_plots(df, out_dir, tag, n_cns):
+    plot_composition(df, out_dir, tag)
+    plot_enrichment(df, out_dir, tag, n_cns)
+    plot_maps(df, out_dir, tag, n_cns)
 
-    ax = axes[i % PLOTS_PER_FIG]
 
-    show_ylabels = (i % PLOTS_PER_FIG) in [0, 2]
+def method_title():
+    return {"cne": f"CNE (perp={PERP}, lam={LAM})",
+            "kmeans_weighted": f"k-means, distance-weighted fractions (perp={PERP})",
+            "cc": f"k-means, standard fractions (m={CC_M})"}[METHOD]
 
-    print(f"Running CNE for k={k}")
-    run_pipeline(df, ds, ax, k, show_ylabels=show_ylabels)
 
-plt.show()
+def make_identifier(n_cns):
+    from cntools.identification import CC, CNE
+    if METHOD == "cne":
+        return CNE(n_cns=n_cns, perp=PERP, lam=LAM, max_neighbors=MAX_NEIGHBORS, seed=SEED, verbose=False)
+    if METHOD == "kmeans_weighted":
+        # same distance weighting as CNE, but no CF-IDF (normalize=False) and no spatial term (lam=0)
+        return CNE(n_cns=n_cns, perp=PERP, lam=0, max_neighbors=MAX_NEIGHBORS, normalize=False,
+                   seed=SEED, verbose=False)
+    if METHOD == "cc":
+        return CC(n_cns=n_cns, m=CC_M, seed=SEED, verbose=False)
+    raise ValueError(f"unknown METHOD {METHOD!r}")
+
+
+def run_one_k(n_cns, ds, df, adata, out_dir):
+    from cntools.datasets import dic_to_flat
+    from cntools.smoothing import NaiveSmooth
+
+    tag = make_tag(METHOD, n_cns)
+    column = f"CN_{METHOD}_{n_cns}"
+    result_csv = cells_csv(METHOD, n_cns)
+
+    if REUSE_RESULTS and result_csv.exists():
+        print(f"Found {result_csv} - skipping the fit, only plotting.")
+        df_k = pd.read_csv(result_csv, index_col=0, dtype={"Image_orig": str, "CT": str})
+        df_k.index = df_k.index.astype(str)
+        adata.obs[column] = df_k["CN"].reindex(adata.obs.index).astype("Int64").astype(str)
+        make_plots(df_k, out_dir, tag, n_cns)
+        return
+
+    # 4. CN identification (+ optional Naive Smoothing) -------------------------
+    print(f"\nRunning {METHOD} for n_cns={n_cns}")
+    identifier = make_identifier(n_cns)
+    cns = identifier.fit(ds)                  # {sample: {image: [CN label per cell]}}
+    if SMOOTH:
+        cns = NaiveSmooth(ds=ds, n_cns=n_cns, feats=identifier.feats, s=SMOOTH_S, verbose=False).fit(cns)
+
+    # 5. save ------------------------------------------------------------------
+    pickle.dump(cns, open(out_dir / f"cns_{tag}.pkl", "wb"))
+
+    df_k = df.copy()
+    df_k["CN"] = dic_to_flat(cns)             # same order as df (sorted by Sample, Image)
+    df_k.to_csv(result_csv)
+
+    composition = pd.crosstab(df_k["CN"], df_k["CT"], normalize="index").round(3)
+    composition.to_csv(out_dir / f"cn_composition_{tag}.csv")
+    print("\nCells per CN:\n", df_k["CN"].value_counts().sort_index().to_string())
+    print("\nCell-type composition per CN:\n", composition.to_string())
+
+    adata.obs[column] = df_k["CN"].reindex(adata.obs.index).astype("Int64").astype(str)
+
+    # 6. plots -----------------------------------------------------------------
+    make_plots(df_k, out_dir, tag, n_cns)
+
+
+def main():
+    from cntools.datasets import Dataset
+
+    out_dir = OUT_DIRS[METHOD]
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2. load ---------------------------------------------------------------
+    adata, obs, xy = read_input()
+    df = load_table(obs, xy)
+    print(f"{len(df)} cells, {df['CT'].nunique()} cell types, "
+          f"{df.groupby(['Sample', 'Image']).ngroups} images, {df['Sample'].nunique()} samples")
+
+    # 3. CNTools dataset (built once, reused for every K) ------------------------
+    ds = Dataset(df, ct_order=None)           # None -> cell types in alphabetical order
+    pickle.dump(ds, open(out_dir / "ds.pkl", "wb"))
+
+    for n_cns in N_CNS_LIST:
+        run_one_k(n_cns, ds, df, adata, out_dir)
+
+    # one h5ad with a CN column per K (cells that were filtered out get <NA>)
+    adata.write_h5ad(out_dir / f"adata_{METHOD}.h5ad")
+    print(f"\nDone. Results are in {out_dir.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
